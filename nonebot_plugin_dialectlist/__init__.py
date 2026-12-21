@@ -10,7 +10,6 @@ require('nonebot_plugin_htmlrender')
 require('nonebot_plugin_userinfo')
 require('nonebot_plugin_alconna')
 require('nonebot_plugin_uninfo')
-require('nonebot_plugin_saa')
 require('nonebot_plugin_apscheduler')
 require('nonebot_plugin_localstore')
 
@@ -19,7 +18,6 @@ import time as t
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Union
 
-import nonebot_plugin_saa as saa
 from arclet.alconna import ArparmaBehavior, MultiVar
 from arclet.alconna.arparma import Arparma
 from nonebot import on_command
@@ -35,6 +33,8 @@ from nonebot_plugin_alconna import (
 	Field,
 	Match,
 	Option,
+	UniMessage,
+	get_target,
 	on_alconna,
 )
 from nonebot_plugin_uninfo import Session, Uninfo, get_session
@@ -93,7 +93,6 @@ __plugin_meta__ = PluginMetadata(
 	type='application',
 	supported_adapters=inherit_supported_adapters(
 		'nonebot_plugin_chatrecorder',
-		'nonebot_plugin_saa',
 		'nonebot_plugin_alconna',
 	),
 	config=Config,
@@ -168,9 +167,9 @@ async def handle_b_cmd(
 			f'该用户在群“{uninfo.scene.name}”{keyword_desc}B话数量为0。'
 		)
 
-	await saa.Text(
+	await UniMessage.text(
 		f'该用户在群“{uninfo.scene.name}”{keyword_desc}B话数量为{rank[0][1]}。'
-	).send(reply=True)
+	).send(reply_to=True)
 
 
 rank_cmd = on_alconna(
@@ -314,16 +313,18 @@ async def handle_rank(
 		logger.debug(f'group_id: {id}')
 
 	if not id:
-		await saa.Text('没有指定群哦').finish()
+		await UniMessage.text('没有指定群哦').finish()
 
 	cfg = effective_config(str(id))
 	if not cfg.enabled:
-		await saa.Text('这个群的排行榜功能被关掉了，找管理员开一下。').finish()
+		await UniMessage.text(
+			'这个群的排行榜功能被关掉了，找管理员开一下。'
+		).finish()
 
 	# -m 只在这一次生效，不改群配置
 	chosen = template.result if getattr(template, 'available', False) else None
 	if chosen and find_template(chosen) is None:
-		await saa.Text(
+		await UniMessage.text(
 			f'没有「{chosen}」这个模板。\n\n{describe_templates()}'
 		).finish()
 
@@ -341,7 +342,7 @@ async def handle_rank(
 	logger.debug(f'获取计数消息花费时间:{t.time() - t1}')
 
 	if not raw_rank:
-		await saa.Text(
+		await UniMessage.text(
 			'没有获取到排行榜数据哦，请确认时间范围和群号是否正确或者关键词是否存在~'
 		).finish()
 
@@ -379,7 +380,7 @@ async def handle_rank(
 	logger.debug(f'获取用户信息花费时间:{t.time() - t1}')
 
 	string = format_rank_text(rank2, keyword, cfg)
-	msg = saa.Text(string)
+	msg = UniMessage.text(string)
 
 	if cfg.visualization:
 		t1 = t.time()
@@ -393,24 +394,24 @@ async def handle_rank(
 			)
 		except RenderError as e:
 			logger.error(TROUBLESHOOTING)
-			msg += saa.Text(
+			msg += UniMessage.text(
 				f'\n（图片渲染失败：{e}，管理员可以在日志里看到排查步骤）'
 			)
 		else:
-			msg += saa.Image(image)
+			msg += UniMessage.image(raw=image)
 			logger.debug(f'群聊消息渲染图片花费时间:{t.time() - t1}')
 
 	if cfg.suffix:
 		timecost = t.time() - state['t1']
-		suffix = saa.Text(cfg.string_suffix.format(timecost=timecost))
+		suffix = UniMessage.text(cfg.string_suffix.format(timecost=timecost))
 		msg += suffix
 	if not msg:
-		await saa.Text('你把可视化都关了哪来的排行榜？').finish()
+		await UniMessage.text('你把可视化都关了哪来的排行榜？').finish()
 
 	if plugin_config.aggregate_transmission:
-		await saa.AggregatedMessageFactory([msg]).finish()
+		await msg.finish()
 	else:
-		await msg.finish(reply=True)
+		await msg.finish(reply_to=True)
 
 
 @get_driver().on_startup
@@ -550,7 +551,12 @@ def _is_admin(event: Event, session: Session) -> bool:
 		return True
 	member = getattr(session, 'member', None)
 	for role in getattr(member, 'roles', None) or []:
-		if getattr(role, 'id', None) in ('admin', 'owner'):
+		role_id = str(getattr(role, 'id', '') or '').lower()
+		role_name = str(getattr(role, 'name', '') or '').lower()
+		if role_id in ('admin', 'owner', 'administrator') or role_name in (
+			'admin',
+			'owner',
+		):
 			return True
 	return False
 
@@ -644,7 +650,11 @@ def _format_group_config(group_id: str) -> str:
 		rows.append(
 			(
 				'推送目标',
-				str(group.push_target.get('platform_type') or '未知'),
+				str(
+					group.push_target.get('adapter')
+					or group.push_target.get('platform_type')
+					or '未知'
+				),
 				group.push_target,
 			)
 		)
@@ -661,7 +671,7 @@ def _format_group_config(group_id: str) -> str:
 def _remember_push_target(
 	event: Event, bot: Bot, group_id: str, force: bool = False
 ) -> None:
-	"""把当前会话的 SAA 发送目标记到群配置里，定时推送才不限于 QQ 群"""
+	"""把当前会话的 Alconna Target 记到群配置里，定时推送才不限于 QQ 群"""
 	existing = store.get(group_id).push_target
 	if existing and not force:
 		return
@@ -669,18 +679,14 @@ def _remember_push_target(
 		# 没开推送的群不用记，等真的开了再存
 		return
 	try:
-		target = saa.get_target(event, bot)
+		target = get_target(event, bot)
 	except Exception as e:  # noqa: BLE001 - 平台没注册提取器很正常
 		logger.debug(f'[dialectlist] 取当前会话的推送目标失败: {e}')
 		return
 	if target is None:
 		return
 	try:
-		payload = (
-			target.model_dump(mode='json')
-			if hasattr(target, 'model_dump')
-			else target.dict()
-		)
+		payload = target.dump()
 	except Exception as e:  # noqa: BLE001
 		logger.debug(f'[dialectlist] 序列化推送目标失败: {e}')
 		return
@@ -689,7 +695,7 @@ def _remember_push_target(
 	store.update(group_id, push_target=payload)
 	logger.info(
 		f'[dialectlist] 已记录群 {group_id} 的推送目标: '
-		f'{payload.get("platform_type")}'
+		f'{payload.get("adapter") or payload.get("platform_type") or "未知"}'
 	)
 
 
@@ -907,7 +913,9 @@ async def handle_style(
 		hint += f'\n想用就发 /B话榜配置 样式 {theme.name}'
 	if layout.id != get_layout(cfg.layout).id:
 		hint += f'\n排版就用 /B话榜配置 布局 {layout.name}'
-	await (saa.Image(image) + saa.Text(hint)).finish(reply=True)
+	await (UniMessage.image(raw=image) + UniMessage.text(hint)).finish(
+		reply_to=True
+	)
 
 
 template_cmd = on_command(
@@ -959,7 +967,9 @@ async def handle_template(
 	hint = f'\n\n模板预览：{chosen.title}（{chosen.name}）'
 	if chosen.name != get_template(cfg.template).name:
 		hint += f'\n想用就发 /B话榜配置 模板 {chosen.name}'
-	await (saa.Image(image) + saa.Text(hint)).finish(reply=True)
+	await (UniMessage.image(raw=image) + UniMessage.text(hint)).finish(
+		reply_to=True
+	)
 
 
 # ---------------- 分布图 ----------------
@@ -1020,13 +1030,13 @@ async def handle_dist(
 		f'{peak_index:02d} 点' if mode == 'hour' else WEEKDAY_LABELS[peak_index]
 	)
 	await (
-		saa.Image(image)
-		+ saa.Text(
+		UniMessage.image(raw=image)
+		+ UniMessage.text(
 			f'\n{names[gid]} · {period} · 共 {total} 条\n'
 			f'{"时段" if mode == "hour" else "星期"}扛把子是 {peak_label}，'
 			f'{values[peak_index]} 条'
 		)
-	).finish(reply=True)
+	).finish(reply_to=True)
 
 
 # ---------------- 多群对比 ----------------
@@ -1097,8 +1107,9 @@ async def handle_compare(
 
 	summary = '\n'.join(f'{row["name"]}：{row["total"]} 条' for row in rows)
 	await (
-		saa.Image(image) + saa.Text(f'\n{period} · 多群对比{note}\n{summary}')
-	).finish(reply=True)
+		UniMessage.image(raw=image)
+		+ UniMessage.text(f'\n{period} · 多群对比{note}\n{summary}')
+	).finish(reply_to=True)
 
 
 # ---------------- 成员跨群 ----------------
@@ -1157,9 +1168,9 @@ async def handle_member(
 
 	top = rows[0]
 	await (
-		saa.Image(image)
-		+ saa.Text(
+		UniMessage.image(raw=image)
+		+ UniMessage.text(
 			f'\n{label} · {period} · 一共 {total} 条\n'
 			f'在「{top["label"]}」说得最多，{top["value"]} 条'
 		)
-	).finish(reply=True)
+	).finish(reply_to=True)

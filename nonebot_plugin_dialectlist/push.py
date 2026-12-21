@@ -2,11 +2,11 @@
 
 from typing import Any, Optional
 
-import nonebot
-import nonebot_plugin_saa as saa
 from apscheduler.triggers.cron import CronTrigger
 from nonebot.adapters import Bot
 from nonebot.log import logger
+from nonebot_plugin_alconna import Target, UniMessage
+from nonebot_plugin_alconna.uniseg.constraint import SupportScope
 from nonebot_plugin_apscheduler import scheduler
 
 from .config import PushGroupConfig, plugin_config
@@ -23,31 +23,59 @@ from .utils import (
 )
 
 
-def _resolve_target(group_id: str) -> Optional[Any]:
-	"""优先用群配置里存下来的 SAA 目标（多平台），老配置回退到 QQ 群"""
+def _target_from_payload(payload: Any) -> Optional[Target]:
+	"""把群配置里存的推送目标还原成 Alconna Target。
+
+	新格式是 Target.dump()；同时兼容迁移前 SAA 存的 QQ Group / QQ Private 目标。
+	"""
+	if not isinstance(payload, dict):
+		return None
+	if 'id' in payload and 'private' in payload:
+		return Target.load(dict(payload))
+	ptype = str(payload.get('platform_type', ''))
+	if ptype == 'QQ Group' and payload.get('group_id') is not None:
+		return Target.group(
+			str(payload['group_id']), scope=SupportScope.qq_client
+		)
+	if ptype == 'QQ Private' and payload.get('user_id') is not None:
+		return Target.user(
+			str(payload['user_id']), scope=SupportScope.qq_client
+		)
+	return None
+
+
+def _resolve_target(group_id: str) -> Optional[Target]:
+	"""优先用群配置里存下来的 Alconna Target（多平台），老配置回退到 QQ 群"""
 	payload = store.get(group_id).push_target
 	if payload:
 		try:
-			return saa.PlatformTarget.deserialize(payload)
+			target = _target_from_payload(payload)
 		except Exception as e:  # noqa: BLE001 - 目标格式变了也不能让推送炸掉
 			logger.warning(
 				f'[push] 群 {group_id} 的推送目标解析失败，回退到 QQ 群: {e}'
 			)
-	try:
-		return saa.TargetQQGroup(group_id=int(group_id))
-	except ValueError:
+			target = None
+		if target is not None:
+			return target
+		if isinstance(payload, dict) and payload.get('platform_type'):
+			logger.warning(
+				f'[push] 群 {group_id} 的旧 SAA 推送目标（{payload["platform_type"]}）'
+				'无法自动迁移；请在本群重新发一次 /B话榜配置 推送 开 保存新的目标'
+			)
+			return None
+	if not str(group_id).isdigit():
 		return None
+	return Target.group(str(group_id), scope=SupportScope.qq_client)
 
 
-def _pick_bot(target: Any) -> Optional[Bot]:
+async def _pick_bot(target: Target) -> Optional[Bot]:
 	"""挑一个能给这个 target 发消息的 bot"""
-	for bot in nonebot.get_bots().values():
-		try:
-			target.arg_dict(bot)
-		except Exception:
-			continue
-		return bot
-	return None
+	try:
+		bot = await target.select()
+	except Exception as e:  # noqa: BLE001 - 找不到兼容 bot 是正常分支
+		logger.debug(f'[push] 选择 bot 失败: {e}')
+		return None
+	return bot if isinstance(bot, Bot) else None
 
 
 async def _check_member_count(
@@ -96,14 +124,14 @@ async def push_rank(group_id: str, cfg: PushGroupConfig) -> None:
 		)
 		return
 
-	bot = _pick_bot(target)
+	bot = await _pick_bot(target)
 	if bot is None:
 		logger.warning(f'[push] 没有可用的 bot 能给群 {group_id} 发消息')
 		return
 
-	# 群人数只有 QQ 群拿得到；其他平台跳过这项检查
-	if isinstance(target, saa.TargetQQGroup) and not await _check_member_count(
-		bot, group_id, cfg.min_members
+	# 群人数检查只对群目标有意义；其他平台拿不到时 _check_member_count 会直接放行
+	if not target.private and not await _check_member_count(
+		bot, str(target.id), cfg.min_members
 	):
 		return
 
@@ -140,7 +168,7 @@ async def push_rank(group_id: str, cfg: PushGroupConfig) -> None:
 	# get_user_infos_from_db 要的是持久化 id，这里不能先换成平台号
 	rank2 = await get_user_infos_from_db(group_id, rank, previous_counts)
 	text = format_rank_text(rank2, cfg=group_cfg)
-	msg = saa.Text(text) if text else None
+	msg = UniMessage.text(text) if text else UniMessage()
 	if group_cfg.visualization:
 		try:
 			image = await get_rank_image(
@@ -152,16 +180,15 @@ async def push_rank(group_id: str, cfg: PushGroupConfig) -> None:
 			)
 		except RenderError as e:
 			logger.exception(f'[push] 群 {group_id} 渲染图片失败，改为只发文字')
-			note = saa.Text(f'\n（图片渲染失败：{e}，管理员可以看日志）')
-			msg = msg + note if msg else note
+			msg += UniMessage.text(f'\n（图片渲染失败：{e}，管理员可以看日志）')
 		else:
-			msg = msg + saa.Image(image) if msg else saa.Image(image)
-	if msg is None:
+			msg += UniMessage.image(raw=image)
+	if not msg:
 		logger.warning('[push] 文字和图片都被关掉了，没有内容可发')
 		return
 
 	try:
-		await msg.send_to(target, bot)
+		await msg.send(target=target, bot=bot)
 	except Exception as e:
 		logger.exception(f'[push] 群 {group_id} 推送失败: {e}')
 		return
